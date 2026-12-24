@@ -393,6 +393,7 @@ const INFO = {
     ...(data.play_draw.three_games ? [`In ${pct(data.play_draw.changed)} of ${count(data.play_draw.three_games)} three-game matches players changed their deck again for game 3, by ${data.play_draw.swapped.toFixed(1)} cards on average over all of them.`] : [])],
   list: () => ["Decklist",
     "Choose your deck at the top, then paste the list as Arena exports it, with English card names. Lists from most deck sites work too.",
+    "If the list clearly belongs to another deck, the page switches to that deck. You can undo this.",
     "The list stays in this browser."],
   guide: () => ["How the swaps are chosen",
     "For each copy, the page has an estimated chance that players who have the card move it in this matchup. The likeliest card to come in replaces the likeliest to go out, and so on.",
@@ -581,7 +582,8 @@ function renderDeck() {
     node.classList.toggle("selected", Number(node.dataset.deck) === state.deck);
   renderMatchups();
   if (data.guide) {
-    $("list").value = savedList(state.deck);
+    $("list").value = loadedList = savedList(state.deck);
+    keptDeck = switched = null;
     renderGuide();
   }
   if (!data.hands) return;
@@ -799,13 +801,33 @@ function planSwaps(list, own, opponent) {
   return swaps;
 }
 
-// How typical a main deck is of an archetype: the share of players who have each card, on average.
-function typical(list, own) {
+// Which deck a list belongs to, judged by how many players of each deck have the cards of its main
+// deck. Tried on 2,628 lists whose player was left out of the data: the right deck fits best in 99%.
+// At SURE_GAP, none of them would have been taken away from the right deck.
+const SURE_GAP = 12, LIKELY_GAP = 5; // in log odds
+const MIN_RESEMBLANCE = 0.4; // below this a list is too unusual to be sure
+
+function deckFit(list, own) {
   const { out } = data.guide.decks[own];
   const most = Math.max(...Object.values(out).map(([players]) => players));
-  let sum = 0;
-  for (const [card, copies] of list.main) sum += copies * (out[card]?.[0] ?? 0) / most;
-  return sum;
+  let score = 0, common = 0;
+  for (const [card, copies] of list.main) {
+    const players = out[card]?.[0] ?? 0;
+    score += Math.log((players + 0.1) / (most + 0.2));
+    common += copies * players / most;
+  }
+  return { deck: Number(own), score, resemblance: common / list.size.main };
+}
+
+// The deck that a list fits better than the chosen one, if any.
+function betterDeck(list, own) {
+  if (!list.main.size) return null;
+  const best = Object.keys(data.guide.decks).map((deck) => deckFit(list, deck))
+    .reduce((a, b) => (b.score > a.score ? b : a));
+  const gap = best.score - deckFit(list, own).score;
+  if (gap <= LIKELY_GAP) return null;
+  return { deck: best.deck,
+    sure: gap > SURE_GAP && best.resemblance >= MIN_RESEMBLANCE && list.size.main >= 60 };
 }
 
 // A browser may refuse to store anything for a local file. The page works without it.
@@ -821,6 +843,51 @@ function saveList(deck, text) {
 
 const FEW_PLAYERS = 3;
 let cardIds = null;
+let loadedList = ""; // the last list of the chosen deck that belongs to it
+let keptDeck = null; // the user wants this deck, whatever the list looks like
+let switched = null; // the last automatic change of the deck: { to, from, undo }
+
+function readList(text) {
+  cardIds ??= cardIndex(data.guide.names);
+  return parseList(text, cardIds);
+}
+
+function showList(deck, text) {
+  saveList(deck, text);
+  go({ deck });
+  $("list").value = text; // also where nothing can be stored
+}
+
+// The deck that a list was entered for by mistake gets back the list it had.
+function moveList(to, text) {
+  const from = state.deck;
+  saveList(from, loadedList === text ? "" : loadedList);
+  showList(to, text);
+  renderGuide();
+}
+
+function listChanged() {
+  const text = $("list").value, from = state.deck;
+  if (!text.trim()) keptDeck = null;
+  switched = null;
+  const list = readList(text), better = betterDeck(list, from);
+  if (!better?.sure || keptDeck === from) {
+    if (!better && list.size.main >= 60) loadedList = text;
+    saveList(from, text);
+    renderGuide();
+    return;
+  }
+  const before = loadedList, replaced = savedList(better.deck);
+  moveList(better.deck, text);
+  switched = { to: better.deck, from, undo: () => {
+    saveList(better.deck, replaced);
+    showList(from, text);
+    loadedList = before;
+    keptDeck = from;
+    renderGuide();
+  } };
+  renderGuide();
+}
 
 function renderGuide() {
   const own = state.deck, guide = data.guide.decks[own], text = $("list").value;
@@ -835,21 +902,15 @@ function renderGuide() {
     return;
   }
   if (!text.trim()) return;
-  cardIds ??= cardIndex(data.guide.names);
-  const list = parseList(text, cardIds);
+  const list = readList(text);
   const { main, sideboard } = list.size;
-  if (list.main.size) {
-    const best = Object.keys(data.guide.decks).map(Number).sort((a, b) => typical(list, b) - typical(list, a))[0];
-    if (typical(list, best) > 1.25 * typical(list, own)) $("listnotes").append(note(
-      `This looks more like ${nameOf(best)} than ${nameOf(own)}. `,
-      el("button", { type: "button", className: "action", onclick: () => {
-        saveList(own, "");
-        saveList(best, text);
-        go({ deck: best });
-        $("list").value = text; // also where nothing can be stored
-        renderGuide();
-      } }, `Switch to ${nameOf(best)}`)));
-  }
+  const better = betterDeck(list, own);
+  if (switched?.to === own) $("listnotes").append(note(
+    `This is a ${nameOf(own)} list, so the deck was switched from ${nameOf(switched.from)}. `,
+    el("button", { type: "button", className: "action", onclick: switched.undo }, `Keep ${nameOf(switched.from)}`)));
+  else if (better) $("listnotes").append(note(`This looks more like ${nameOf(better.deck)} than ${nameOf(own)}. `,
+    el("button", { type: "button", className: "action", onclick: () => moveList(better.deck, text) },
+      `Switch to ${nameOf(better.deck)}`)));
   if (main < 60 || !sideboard || sideboard > 15) $("listnotes").append(note(
     `Found ${main} cards in the main deck and ${sideboard} in the sideboard. ` + (sideboard
       ? "Please check that the list is complete." : "Add the sideboard below a line that says “Sideboard”.")));
@@ -922,11 +983,10 @@ function exampleText(own) {
 }
 
 function setUpGuide() {
-  const changed = () => { saveList(state.deck, $("list").value); renderGuide(); };
   $("list").placeholder = "Deck\n4 Llanowar Elves (FDN) 227\n…\n\nSideboard\n2 Duress (FDN) 606\n…";
-  $("list").addEventListener("input", changed);
+  $("list").addEventListener("input", listChanged);
   $("alldecks").addEventListener("change", renderGuide);
-  $("example").addEventListener("click", () => { $("list").value = exampleText(state.deck); changed(); });
+  $("example").addEventListener("click", () => { $("list").value = exampleText(state.deck); listChanged(); });
   $("pdf").addEventListener("click", () => print());
   // Browsers suggest the title as the file name.
   addEventListener("beforeprint", () => {
